@@ -20,7 +20,7 @@ test("five milestones use the approved labels", () => {
 
 test("every documented readiness stage maps conservatively", () => {
   const expected = {
-    waiting_for_pci: 0, transport_detected: 1, waiting_for_driver: 1, waiting_for_link: 2,
+    waiting_for_pci: 0, transport_detected: 0, waiting_for_driver: 1, waiting_for_link: 2,
     waiting_for_hdmi: 3, ready_display_pending: 3, waiting_for_audio: 4, waiting_for_session: 4, stabilizing: 4,
   };
   for (const [stage, active] of Object.entries(expected)) {
@@ -156,7 +156,7 @@ test("completed-state quiet dismissal and store-owned polling are unchanged", ()
   assert.match(panel, /timer = setTimeout\(finish, 3500\)/);
   const monitor = read("connection-monitor.ts");
   assert.equal((monitor.match(/schedule\(/g) ?? []).length, 1, "one poll loop");
-  assert.match(monitor, /schedule\(\(\) => void poll\(\), 1000\)/);
+  assert.match(monitor, /schedule\(\(\) => void poll\(\), delay\)/);
 });
 
 test("reduced motion removes shimmer and pulse; stale removes all motion", () => {
@@ -262,4 +262,51 @@ test("action_required keeps no milestone claim because it also covers earlier st
   assert.equal(m.activeStep, -1);
   assert.ok(m.steps.every(step => step.state === "pending"));
   assert.equal(m.attention, true);
+});
+
+test("USB4 transport, PCI wait and link recovery stay at detection until enumeration", () => {
+  const p = {snapshot:{observed_at:new Date().toISOString(), game_state:"idle", gpus:[]},
+    inference:{mode:"portable"}, connection_readiness:{stage:"transport_detected",
+      code:"connection.waiting_for_pci", checks_age_ms:0, checks:{gpu:false, link:false, idle:true}}};
+  const recovery = {schema_version:1, enabled:true, code:"automatic_recovery.enabled",
+    decision_code:"automatic_recovery.transport_unresolved"};
+  const read = () => connectionLiveStatus(p, {enabled:true, stage:"observing", recovery}, "journal.idle");
+  for (const stage of ["transport_detected", "waiting_for_pci"]) {
+    p.connection_readiness.stage = stage;
+    for (const code of ["automatic_recovery.transport_unresolved", "automatic_recovery.settling",
+      "automatic_recovery.started", "link_recovery.trained"]) {
+      recovery.decision_code = code;
+      const live = read();
+      const model = view(live);
+      assert.equal(model.milestones.activeStep, 0);
+      assert.equal(model.milestones.observedDone, 0);
+      assert.equal(model.deviceLabel, "Looking for eGPU");
+      assert.doesNotMatch(live.title, /eGPU detected|GPU driver/i);
+      assert.equal(live.canSwitch, false);
+    }
+  }
+  p.connection_readiness.stage = "waiting_for_driver";
+  assert.equal(view(read()).milestones.activeStep, 1);
+  assert.equal(read().title, "Waiting for GPU driver");
+  p.connection_readiness.stage = "waiting_for_link";
+  p.connection_readiness.checks.gpu = true;
+  assert.equal(view(read()).deviceLabel, "eGPU detected");
+  assert.equal(view(read()).milestones.activeStep, 2);
+});
+
+test("interrupted startup explains the pause without claiming GPU detection", () => {
+  for (const [stage, code] of [["link_training_failed", "connection.transport_dropped_before_pci"],
+      ["action_required", "connection.verified_absence_required"]]) {
+    const p = {snapshot:{observed_at:new Date().toISOString(), game_state:"idle"},
+      inference:{mode:"portable"}, connection_readiness:{stage, code, checks_age_ms:0, checks:{gpu:false}}};
+    const live = connectionLiveStatus(p, {enabled:false}, "journal.idle");
+    const model = view(live);
+    assert.equal(model.milestones.attention, true);
+    assert.equal(model.milestones.observedDone, 0);
+    assert.match(model.detail, /USB4|recovery paused/i);
+    assert.doesNotMatch(model.deviceLabel, /detected/i);
+    assert.equal(live.canSwitch, false);
+    p.connection_readiness.checks_age_ms = 15000;
+    assert.equal(view(connectionLiveStatus(p, null, "journal.idle")).deviceLabel, "eGPU status unavailable");
+  }
 });

@@ -103,3 +103,126 @@ test('disconnected then fresh waiting_for_pci opens the popup exactly once',asyn
  assert.equal(h.monitor.store.get().stage,'waiting_for_driver');
  h.monitor.stop();
 });
+
+function withCheckAge(connected, age) {
+  const reading = sample(connected);
+  reading.payload.connection_readiness.checks_age_ms = age;
+  return reading;
+}
+
+test('old readiness cannot close, reopen, or rearm a hidden popup on a fresh snapshot', async () => {
+  const h = harness(sample(false));
+  await settle();
+  await h.step(sample(true));
+  for (const age of [20_000, 15_000, undefined, null, -1, NaN, Infinity, '0']) {
+    await h.step(withCheckAge(false, age));
+    assert.equal(h.monitor.store.get().expiresAt, 0);
+    assert.equal(h.monitor.store.get().canSwitch, false);
+    assert.equal(h.closed, 0);
+    await h.step(sample(true));
+    assert.equal(h.opened, 1);
+  }
+  h.hide();
+  await h.step(withCheckAge(false, 20_000));
+  await h.step(sample(true));
+  assert.equal(h.opened, 1);
+  await h.step(sample(false));
+  await h.step(sample(true));
+  assert.equal(h.opened, 2);
+  h.monitor.stop();
+});
+
+test('only fresh evidence can establish a baseline or start a popup', async () => {
+  const h = harness(withCheckAge(false, 20_000));
+  await settle();
+  await h.step(sample(true));
+  assert.equal(h.opened, 0);
+  await h.step(sample(false));
+  await h.step(withCheckAge(true, 15_000));
+  assert.equal(h.opened, 0);
+  await h.step(withCheckAge(true, 14_000));
+  assert.equal(h.opened, 1);
+  h.monitor.stop();
+});
+
+test('stale absence preserves the remount receipt until a fresh observation', async () => {
+  let active = true;
+  const h = harness(withCheckAge(false, 20_000), {
+    active: () => active, begin() {}, clear() {active = false;},
+  });
+  await settle();
+  assert.equal(active, true);
+  await h.step(sample(true));
+  assert.equal(h.opened, 1);
+  await h.step(sample(false));
+  assert.equal(h.closed, 1);
+  assert.equal(active, false);
+  h.monitor.stop();
+});
+
+test('background reads slow only during verified detached gameplay with automatic docking off', async () => {
+  let next, delay;
+  const reading = sample(false);
+  const c = reading.payload.connection_readiness;
+  c.code = "connection.disconnected";
+  c.poll_after_ms = 5000;
+  reading.automatic.enabled = false;
+  reading.payload.snapshot.game_state = "running";
+  const h = startConnectionMonitor({
+    read:async()=>reading, show:()=>({Close(){}}),
+    schedule:(cb, ms)=>{next = cb; delay = ms; return 1;}, cancel() {},
+  });
+  const poll = async expected => {next(); await settle(); assert.equal(delay, expected);};
+  await settle();
+  assert.equal(delay, 2000);
+  c.checks_age_ms = 20000;
+  await poll(1000);
+  c.checks_age_ms = 0;
+  reading.automatic.enabled = true;
+  await poll(1000);
+  reading.automatic.enabled = false;
+  reading.payload.snapshot.game_state = "idle";
+  await poll(1000);
+  reading.payload.snapshot.game_state = "running";
+  c.stage = "transport_detected";
+  await poll(1000);
+  h.stop();
+});
+
+test('a late native close after reconnect cannot retire the new controller popup', async () => {
+  let next, value = sample(false), active = false;
+  const closed = [];
+  const h = startConnectionMonitor({
+    read:async()=>value,
+    presentation:{active:()=>active, begin(){active=true;}, clear(){active=false;}},
+    show:(_store,_switch,close)=>{closed.push(close);return {Close(){}};},
+    schedule:cb=>{next=cb;return 1;}, cancel(){},
+  });
+  const poll = async connected => {value=sample(connected);next();await settle();};
+  await settle();
+  await poll(true);
+  await poll(false);
+  await poll(true);
+  assert.equal(closed.length, 2);
+  closed[0]();
+  assert.equal(active, true);
+  h.open();
+  assert.equal(closed.length, 2);
+  closed[1]();
+  assert.equal(active, false);
+  h.stop();
+});
+
+test('a time jump cannot restore a popup beyond its thirty second lifetime', async () => {
+  let stamp = 50000, raw = null;
+  const receipt = createConnectionPresentationReceipt({
+    getItem:()=>raw, setItem:(_key,v)=>{raw=v;}, removeItem:()=>{raw=null;},
+  }, ()=>stamp);
+  receipt.begin();
+  stamp -= 60000;
+  assert.equal(receipt.active(), false);
+  assert.equal(raw, null);
+  receipt.begin();
+  stamp += 30000;
+  assert.equal(receipt.active(), false);
+});

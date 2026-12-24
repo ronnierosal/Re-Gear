@@ -26,7 +26,7 @@ export type MilestoneModel = {
 // safety or GPU identity. Stages absent here never advance anything.
 const STAGE_STEP: Record<string, number> = {
   waiting_for_pci: 0,
-  transport_detected: 1,
+  transport_detected: 0,
   waiting_for_driver: 1,
   waiting_for_link: 2,
   waiting_for_hdmi: 3,
@@ -46,6 +46,18 @@ const ATTENTION_STAGES = new Set(["link_training_failed", "action_required", "ga
 export const SLOW_NOTICE_SECONDS = 30;
 
 
+const milestoneDetail: Record<string, string> = {
+  "Saved TV not found · Check HDMI": "Saved TV not found",
+  "TV identity changed · Check HDMI": "TV identity changed",
+  "USB4 connected · Looking for eGPU": "USB4 · Detecting eGPU",
+  "USB4 interrupted · Recovery paused": "USB4 interrupted",
+  "Recovery paused · Check eGPU diagnostics": "Recovery paused · Diagnostics",
+  "Preparing eGPU link recovery": "Preparing recovery",
+  "eGPU link recovered — waiting for GPU": "Checking for eGPU",
+  "Recovery limit reached — check eGPU diagnostics": "Recovery limit reached",
+  "Waiting to retry eGPU recovery": "Waiting to retry",
+  "eGPU ready — waiting for TV HDMI": "Waiting for TV HDMI",
+};
 const compactDetail: Record<string, string> = {
   "Waiting for eGPU detection": "Detecting eGPU",
   "Waiting for GPU driver": "Loading GPU driver",
@@ -66,12 +78,10 @@ export function connectionMilestones(status: LiveStatus & {displayPending?: bool
   // blocked check) is attention; the copy stays the backend-derived title.
   const prerequisiteBlocked = status.rows.some(row => row.state === "blocked");
   const attention = fresh && !complete && (ATTENTION_STAGES.has(stage) || prerequisiteBlocked);
-  const recoveringBeforeGpu = status.recoveryStage === "settling"
-    || status.recoveryStage === "started" || status.recoveryStage === "trained";
   const activeStep = complete ? MILESTONE_LABELS.length
     : status.phase === "switching" ? 4
+    : status.detectionInterrupted ? 0
     : stage in ATTENTION_STEP ? ATTENTION_STEP[stage]
-    : recoveringBeforeGpu ? 1
     : stage in STAGE_STEP ? STAGE_STEP[stage] : -1;
   const steps: Milestone[] = MILESTONE_LABELS.map((label, index) => {
     const state: MilestoneState = activeStep < 0 ? "pending"
@@ -81,7 +91,7 @@ export function connectionMilestones(status: LiveStatus & {displayPending?: bool
     // Stale evidence is history: nothing stays green or animated as current.
     return {label, state: fresh ? state : state === "pending" ? "pending" : "stale"};
   });
-  const reason = compactDetail[status.title] ?? status.title;
+  const reason = milestoneDetail[status.title] ?? compactDetail[status.title] ?? status.title;
   const known = activeStep >= 0 && activeStep < MILESTONE_LABELS.length;
   const headline = !fresh ? "Waiting for a fresh update"
     : complete ? "Connected to TV"
@@ -123,6 +133,10 @@ export function connectionProgressViewModel(status: LiveStatus & {displayPending
     // Audio recovery readiness is not proof of active TV audio output.
     {key:"audio",label:"TV audio",state:"pending",stateLabel:"Check sound"},
   ];
+  const gpuReady = status.rows.some(row => row.label === "GPU and driver" && row.state === "ready");
+  const connectedLabel = status.detectionInterrupted ? "eGPU unconfirmed"
+    : status.stage === "transport_detected" || status.stage === "waiting_for_pci" ? "Looking for eGPU"
+    : gpuReady ? `${status.gpuName ?? "eGPU"} detected` : "eGPU unconfirmed";
   const delayNotice = fresh && !status.displayPending && !rows.some(row=>row.state === "blocked" || row.state === "error") && status.phase !== "complete" && Number.isFinite(status.seconds) && status.seconds >= 60
     ? status.seconds < 180
       ? "Taking longer than expected. Connection may take up to three minutes; completion is not guaranteed."
@@ -133,7 +147,7 @@ export function connectionProgressViewModel(status: LiveStatus & {displayPending
       : status.phase !== "complete" ? "TV activation is not yet confirmed. This popup will close after the TV switch is confirmed." : undefined,
     elapsedSeconds:status.seconds,
     deviceLabel:!fresh ? "eGPU status unavailable"
-      : status.connected ? `${status.gpuName ?? "eGPU"} detected` : "Waiting for eGPU",
+      : status.connected ? connectedLabel : "Waiting for eGPU",
     detail:!fresh ? "Refreshing status" : phase === "ready"
       ? "TV switch complete. Check picture and sound. Closing automatically…" : compactDetail[status.title] ?? status.title,
     keepConnectedMessage:"Keep eGPU connected · Hide keeps docking active.",

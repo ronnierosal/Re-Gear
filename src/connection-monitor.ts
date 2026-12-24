@@ -24,7 +24,8 @@ export function createConnectionPresentationReceipt(
         const raw = storage?.getItem(PRESENTATION_KEY) ?? "";
         const match = /^v1:(\d+)$/.exec(raw);
         const expiresAt = match ? Number(match[1]) : 0;
-        if (!Number.isSafeInteger(expiresAt) || expiresAt <= now()) {
+        const remaining = expiresAt - now();
+        if (!Number.isSafeInteger(expiresAt) || !(remaining > 0 && remaining <= PRESENTATION_TTL_MS)) {
           if (raw) storage?.removeItem(PRESENTATION_KEY);
           return false;
         }
@@ -53,28 +54,51 @@ export function startConnectionMonitor(deps: Dependencies) {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let modal: Modal | null = null;
-  const closeSurface = () => { modal?.Close(); modal = null; };
+  let generation = 0;
+  const closeSurface = () => {
+    // Invalidate before Close, which may call back synchronously or after a remount.
+    generation++;
+    const previousModal = modal;
+    modal = null;
+    previousModal?.Close();
+  };
   const retire = () => { deps.presentation?.clear(); closeSurface(); };
   const open = (switchTv?: () => void) => {
-    if (!stopped && !modal) modal = deps.show(store, switchTv, () => {
+    if (stopped || modal) return;
+    const owner = ++generation;
+    const shown = deps.show(store, switchTv, () => {
+      if (owner !== generation) return;
+      generation++;
       modal = null;
       deps.presentation?.clear();
     });
+    if (generation === owner) modal = shown;
   };
   const poll = async () => {
+    let delay = 1000;
     try {
       const {payload, automatic, journal} = await deps.read();
       if (stopped) return;
       const status = connectionLiveStatus(payload, automatic, journal);
       store.set(status);
-      const age = Date.now() - Date.parse(payload.snapshot.observed_at);
-      if (payload.connection_readiness && Number.isFinite(age) && age >= -5000 && age < 15000) {
+      // The snapshot and the readiness scan have independent timestamps.
+      // Publish stale status, but only a current pair may change popup lifetime.
+      if (status.stage && Date.now() < status.expiresAt) {
         const attached = status.connected;
         const newConnection = previous === false && attached;
         const restorePresentation = previous === undefined && attached
           && deps.presentation?.active() === true;
         previous = attached;
-        if (!attached) retire();
+        if (!attached) {
+          retire();
+          // Keep the normal cadence on discovery, stale data and automatic docking.
+          // Detached gameplay has no active connection progress to animate.
+          const c = payload.connection_readiness;
+          if (c?.code === "connection.disconnected" && c.poll_after_ms >= 2000
+              && payload.snapshot.game_state === "running" && automatic.enabled === false) {
+            delay = 2000;
+          }
+        }
         else if (restorePresentation && payload.snapshot.game_state === "idle") open();
         else if (newConnection && payload.snapshot.game_state === "idle"
           && payload.inference.mode !== "docked_egpu") {
@@ -86,7 +110,7 @@ export function startConnectionMonitor(deps: Dependencies) {
       if (!stopped) store.set({...store.get(), expiresAt: 0, canSwitch: false});
     } finally {
       // One in-flight read, no overlapping polling or new hardware mutation.
-      if (!stopped) timer = schedule(() => void poll(), 1000);
+      if (!stopped) timer = schedule(() => void poll(), delay);
     }
   };
   void poll();
