@@ -72,7 +72,10 @@ jobs:
       - name: Check architecture boundaries
         run: python scripts/check_architecture.py
       - name: Run unit and fixture tests
-        run: python -m unittest discover -s tests -v
+        # Ownership-sensitive fixtures must start with non-group-writable defaults.
+        run: |
+          umask 0022
+          python -m unittest discover -s tests -v
       - name: Test privileged installer with isolated fixtures
         # Root ownership, procfs and dirfd semantics are security boundaries.
         # Tests patch all installation roots and service operations.

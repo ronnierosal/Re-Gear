@@ -45,6 +45,12 @@ skips or expected failures. When reorganizing tests, review the counts in
 `scripts/run_required_tests.py` against the Linux results. Run privileged
 fixtures only inside isolated Linux test environments.
 
+Run full Linux discovery with the same file creation mask as CI. For
+example, use `(umask 0022 && python -m unittest discover -s tests -v)`
+in a subshell. With a group-writable default such as 0002, some fixtures
+create files that the ownership checks correctly reject. Keep the runtime
+checks intact and use a fresh fixture directory when repeating the test.
+
 When updating CI actions, verify each full commit against its upstream
 release and keep the adjacent version comment current. For Ruff updates,
 refresh the version and wheel hashes in `scripts/requirements-ci.txt` from

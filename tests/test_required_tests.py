@@ -91,6 +91,6 @@ class WorkflowTests(unittest.TestCase):
                 self.assertRegex(action, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
             if filename == "ci.yml":
                 self.assertTrue(any(item.startswith("actions/upload-artifact@") for item in uses))
-                self.assertIn("python -m unittest discover -s tests -v", source)
+                self.assertRegex(source, r"umask 0022\s+python -m unittest discover -s tests -v")
                 self.assertIn("--require-hashes -r scripts/requirements-ci.txt", source)
                 self.assertIn("pnpm install --frozen-lockfile", source)
