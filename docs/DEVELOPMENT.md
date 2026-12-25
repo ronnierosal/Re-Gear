@@ -29,6 +29,27 @@ Use the smallest check that can falsify the current change:
 - hardware-affecting change: all applicable local gates before a separately
   approved supervised session
 
+For a focused safety check without Linux root privileges, run this from
+the repository root with Python 3.11 or newer.
+
+```text
+python -m scripts.run_required_tests portable
+```
+
+This selection covers transition and sleep policy, process release, device
+authorization, support privacy and the test runner. Full Linux discovery
+remains required. CI also runs installer, whole-dock, dock-power, recovery
+and user-delivery groups in isolated Linux jobs as root. Each named group
+must meet the recorded minimum count and run every discovered test with no
+skips or expected failures. When reorganizing tests, review the counts in
+`scripts/run_required_tests.py` against the Linux results. Run privileged
+fixtures only inside isolated Linux test environments.
+
+When updating CI actions, verify each full commit against its upstream
+release and keep the adjacent version comment current. For Ruff updates,
+refresh the version and wheel hashes in `scripts/requirements-ci.txt` from
+the same PyPI release and verify a clean hash-checked installation.
+
 At integration, deployment, or release gates run:
 
 ```text
