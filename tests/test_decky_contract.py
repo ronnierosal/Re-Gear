@@ -396,7 +396,11 @@ class DeckyContractTests(unittest.TestCase):
         source = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("actions/upload-artifact@v4", source)
+        self.assertRegex(
+            source,
+            r"(?m)^ +- name: Upload controlled validation artifact\n"
+            r" +uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9(?: +#.*)?$",
+        )
         self.assertIn("retention-days: 14", source)
         self.assertIn("out/source-revision.txt", source)
         self.assertIn("out/SHA256SUMS.txt", source)
