@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import stat
 
-from ...profiles.gpd_g1 import GpdG1Match, match_gpd_g1
+from ...profiles.gpd_g1 import GPU_ID, GpdG1Match, match_gpd_g1
 from .drm import DrmDiscovery
 from .pci import PciUsb4Discovery, Usb4DeviceRecord
 
@@ -109,7 +109,10 @@ class G1ConnectionTopologyDiscovery:
 
     def observe(self) -> G1ConnectionTopologyObservation:
         cards = self._drm.scan()
-        pci = self._pci_usb4.scan_pci()
+        # This observation uses only verified matches. PCI alone can establish
+        # detection, but verification always requires a matching DRM card.
+        has_candidate = any((card.vendor, card.device) == GPU_ID for card in cards)
+        pci = self._pci_usb4.scan_pci() if has_candidate else ()
         usb4, usb4_complete = self._pci_usb4.scan_usb4_checked()
         external = tuple(item for item in usb4 if not _identityless_host_router(item))
         candidates = tuple(
