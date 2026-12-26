@@ -42,6 +42,50 @@ def tapex():
 
 
 class ConnectionReadinessAdapterTests(unittest.TestCase):
+    def test_nonmatching_cards_skip_pci_but_refresh_drm_and_usb4(self):
+        cards = (
+            DrmCardRecord("card1", "", "0x1002", "0x1234", True, "amdgpu"),
+            DrmCardRecord("card2", "", "0x1234", "0x7480", False, "other"),
+        )
+        drm = Mock(wraps=Drm(cards))
+        bus = Mock(wraps=Pci(records=g1_records()))
+        discovery = G1ConnectionTopologyDiscovery(drm=drm, pci_usb4=bus)
+
+        for _ in range(100):
+            self.assertEqual(
+                discovery.observe(),
+                adapter.G1ConnectionTopologyObservation(transport_absent_verified=True),
+            )
+        self.assertEqual(drm.scan.call_count, 100)
+        self.assertEqual(bus.scan_usb4_checked.call_count, 100)
+        bus.scan_pci.assert_not_called()
+
+    def test_late_drm_card_resumes_fresh_pci_checks_until_removal(self):
+        drm = Drm()
+        inventory = Pci(records=g1_records(), usb4=(tapex(),))
+        bus = Mock(wraps=inventory)
+        discovery = G1ConnectionTopologyDiscovery(drm=drm, pci_usb4=bus)
+        transport_only = adapter.G1ConnectionTopologyObservation(
+            transport_identity="transport:" + "a" * 16, transport_present=True,
+        )
+        self.assertEqual(discovery.observe(), transport_only)
+        bus.scan_pci.assert_not_called()
+
+        drm.cards = (DrmCardRecord("card9", GPU_BDF, "0x1002", "0x7480", False, "amdgpu"),)
+        self.assertTrue(discovery.observe().driver_ready)
+        inventory.records = ()
+        self.assertEqual(discovery.observe(), transport_only)
+        inventory.records = g1_records()
+        self.assertTrue(discovery.observe().pci_complete)
+        self.assertEqual(bus.scan_pci.call_count, 3)
+
+        drm.cards = ()
+        inventory.usb4 = ()
+        inventory.complete = False
+        self.assertEqual(discovery.observe(), adapter.G1ConnectionTopologyObservation())
+        self.assertEqual(bus.scan_pci.call_count, 3)
+        self.assertEqual(bus.scan_usb4_checked.call_count, 5)
+
     def test_exact_g1_hdmi_is_bound_to_g1_drm_card(self):
         card = DrmCardRecord(
             "card9", GPU_BDF, "0x1002", "0x7480", False, "amdgpu",
