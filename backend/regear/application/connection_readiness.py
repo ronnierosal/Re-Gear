@@ -103,10 +103,15 @@ class ConnectionReadinessLifecycle:
     def status(self) -> ConnectionReadinessStatus:
         return self._status
 
+    @property
+    def requires_verified_absence(self) -> bool:
+        """A pre-PCI transport failure blocks retries until confirmed removal."""
+        return self._failure_requires_absence
+
     def update(self, observation: ConnectionReadinessObservation) -> ConnectionReadinessStatus:
         now = self._clock()
 
-        if observation.transport_absent_verified:
+        if observation.transport_absent_verified is True and observation.transport_present is False:
             self._reset_window()
             self._failure_requires_absence = False
             self._status = self._make_status(

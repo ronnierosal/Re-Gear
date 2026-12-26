@@ -178,7 +178,7 @@ test("automatic recovery refines pre-GPU copy without inventing readiness",()=>{
  const p=sample();p.connection_readiness.stage="waiting_for_pci";p.connection_readiness.checks.gpu=false;p.connection_readiness.checks.link=false;
  const automatic={enabled:true,stage:"settling",recovery:{schema_version:1,enabled:true,code:"automatic_recovery.enabled",decision_code:"automatic_recovery.settling"}};
  let s=status(p,automatic,"journal.idle");
- assert.equal(s.recoveryStage,"settling");assert.equal(s.title,"eGPU detected — preparing link recovery");
+ assert.equal(s.recoveryStage,"settling");assert.equal(s.title,"Preparing eGPU link recovery");
  assert.equal(s.rows[0].state,"waiting");assert.equal(s.rows[1].state,"waiting");assert.equal(s.phase,"checking");
  automatic.recovery.decision_code="automatic_recovery.started";s=status(p,automatic,"journal.idle");
  assert.equal(s.recoveryStage,"started");assert.equal(s.title,"Recovering eGPU link");
@@ -214,4 +214,52 @@ test("player blockers remain prominent while recovery is observed",()=>{
  s=status(p,automatic,"journal.result_required");
  assert.equal(s.recoveryStage,"started");assert.equal(s.title,"Previous result needs acknowledgement");
  assert.equal(s.rows.at(-1).state,"blocked");
+});
+
+test("saved TV guidance follows verified HDMI waiting evidence and yields to blockers", () => {
+  const p = sample();
+  const c = p.connection_readiness;
+  c.stage = "ready_display_pending";
+  c.checks.hdmi = false;
+  c.window_age_ms = 480000;
+  const read = () => status(p, {enabled:true, stage:"waiting"}, "journal.idle");
+  for (const [state, code, message] of [
+    ["waiting", "saved_tv.awaiting_display", "Waiting for saved TV"],
+    ["settled", "saved_tv.not_found", "Saved TV not found · Check HDMI"],
+    ["unobservable", "saved_tv.display_scan_incomplete", "TV scan incomplete"],
+    ["unobservable", "saved_tv.record_unreadable", "Saved TV profile unavailable"],
+    ["settled", "saved_tv.identity_contradicted", "TV identity changed · Check HDMI"],
+  ]) {
+    p.saved_tv = {schema_version:1, searching:true, state, code};
+    assert.equal(read().title, message);
+    assert.equal(read().canSwitch, false);
+    assert.equal(read().phase, "checking");
+    assert.equal(read().rows.find(row=>row.label === "TV HDMI detected").state, "waiting");
+  }
+  p.snapshot.game_state = "running";
+  assert.equal(read().title, "Close the game to continue");
+  p.snapshot.game_state = "idle";
+  assert.equal(status(p, null, "journal.busy").title, "Previous result needs acknowledgement");
+  c.checks_age_ms = 15000;
+  assert.equal(read().title, "Waiting for a fresh status update");
+  c.checks_age_ms = 0;
+  c.stage = "waiting_for_audio";
+  c.checks.hdmi = true;
+  c.window_age_ms = 10000;
+  assert.equal(read().title, "Checking audio recovery");
+  c.stage = "ready_idle";
+  assert.equal(read().title, "Ready — waiting for automatic switch");
+});
+
+test("inconsistent saved TV readings cannot supply a diagnosis or claim a switch", () => {
+  const p = sample();
+  p.connection_readiness.stage = "ready_display_pending";
+  p.connection_readiness.checks.hdmi = false;
+  for (const delta of [{schema_version:2}, {searching:false}, {state:"ready"},
+    {code:"saved_tv.ready"}, {code:"private display label"}]) {
+    p.saved_tv = {schema_version:1, searching:true, state:"settled", code:"saved_tv.not_found", ...delta};
+    const s = status(p, {enabled:false}, "journal.idle");
+    assert.equal(s.title, "eGPU ready — waiting for TV HDMI");
+    assert.equal(s.canSwitch, false);
+  }
 });
