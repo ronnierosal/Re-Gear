@@ -21,7 +21,7 @@ const bundle = [
   "quick-access/expanded-command-center/tile-source",
 ].map((path, index) => (index === 0 ? load(path) : strip(load(path)))).join("\n");
 const m = await import(`data:text/javascript;base64,${Buffer.from(bundle).toString("base64")}`);
-const { buildTiles, createTilePublisher, tabs } = m;
+const { buildTiles, createTilePublisher, sameTileView, tabs } = m;
 
 const evidence = (text, known = true, verified = true) => ({ text, known, verified });
 const egpuPresentation = () => ({
@@ -293,7 +293,97 @@ test("read is stable by reference between publishes", () => {
   assert.equal(source.read(), source.read());
 });
 
-test("publish replaces the view and notifies every subscriber once", () => {
+test("100 equivalent fresh readings produce one notification and one view", (t) => {
+  const { source, publish } = createTilePublisher();
+  let notifications = 0;
+  source.subscribe(() => { notifications += 1; });
+  const views = new Set();
+  for (let i = 0; i < 100; i += 1) {
+    publish(full());
+    views.add(source.read());
+  }
+  t.diagnostic(`100 publications: notifications=${notifications}, distinct views=${views.size}`);
+  assert.equal(notifications, 1);
+  assert.equal(views.size, 1);
+  assert.deepEqual(source.read(), buildTiles(full()));
+});
+
+test("expired snapshot changes stay silent until a fresh reading arrives", () => {
+  const readings = { ...full(), fresh: false };
+  const { source, publish } = createTilePublisher(readings);
+  const initial = source.read();
+  let notifications = 0;
+  source.subscribe(() => { notifications += 1; });
+  readings.egpu.connection = evidence("Link down");
+  publish(readings);
+  assert.equal(source.read(), initial);
+  assert.equal(notifications, 0);
+  readings.fresh = true;
+  publish(readings);
+  assert.equal(source.read().egpu.find(tile => tile.id === "link").value, "Link down");
+  assert.equal(notifications, 1);
+});
+
+test("changes and independent expiry reach listeners immediately, including recovery", () => {
+  const readings = full();
+  const { source, publish } = createTilePublisher(readings);
+  const observed = [];
+  source.subscribe(() => observed.push(source.read()));
+  const expectChange = () => {
+    const before = source.read();
+    const count = observed.length;
+    publish(readings);
+    assert.equal(observed.length, count + 1);
+    assert.notEqual(source.read(), before);
+    assert.equal(observed.at(-1), source.read());
+    assert.deepEqual(source.read(), buildTiles(readings));
+    publish(readings);
+    assert.equal(observed.length, count + 1);
+    assert.equal(observed.at(-1), source.read());
+  };
+
+  // Reuse and update the same input. Only the resulting tiles establish equality.
+  readings.egpu.disconnect.reason = "An application may still be using the GPU.";
+  expectChange();
+  readings.displayTarget = evidence("External");
+  expectChange();
+  readings.controller.external.text = "Connected";
+  expectChange();
+  readings.manualWatts = 18;
+  expectChange();
+  for (const flag of ["fresh", "controllerFresh", "performanceFresh"]) {
+    readings[flag] = false;
+    expectChange();
+    readings[flag] = true;
+    expectChange();
+  }
+});
+
+test("view equality includes every tab, tile position and nested widget field", () => {
+  const widget = { primary: "15 W", secondary: "Limit", grade: "active" };
+  const tile = { id: "manual", title: "Manual", value: "15 W", detail: "Limit", widget };
+  const other = { ...tile, id: "other" };
+  const view = { quick: [tile, other] };
+  assert.equal(sameTileView(view, structuredClone(view)), true);
+  assert.equal(sameTileView(view, { quick: [other, tile] }), false);
+  assert.equal(sameTileView(view, { quick: [tile] }), false);
+  for (const tab of tabs) {
+    assert.equal(sameTileView({}, { [tab]: [tile] }), false, tab);
+    assert.equal(sameTileView({ [tab]: [tile] }, {}), false, tab);
+  }
+  for (const change of [
+    { id: "new" }, { title: "New" }, { value: "16 W" }, { detail: "Updated" },
+    { tone: "warning" }, { wide: true }, { empty: true }, { layoutKey: "large" },
+    { artworkControlId: "control" }, { widget: undefined },
+    { widget: { ...widget, primary: "16 W" } },
+    { widget: { ...widget, secondary: "Updated" } },
+    { widget: { ...widget, grade: "quiet" } },
+  ]) {
+    assert.equal(sameTileView(view, { quick: [{ ...tile, ...change }, other] }), false);
+  }
+});
+
+test("a changed publish replaces the view and notifies every subscriber once", () => {
   const { source, publish } = createTilePublisher();
   const before = source.read();
   let a = 0, b = 0;
@@ -302,7 +392,7 @@ test("publish replaces the view and notifies every subscriber once", () => {
   publish(full());
   assert.equal(a, 1);
   assert.equal(b, 1);
-  assert.notEqual(source.read(), before, "a publish must produce a new view");
+  assert.notEqual(source.read(), before, "changed tiles must produce a new view");
   assert.equal(source.read(), source.read(), "and be stable again afterwards");
 });
 
@@ -312,7 +402,7 @@ test("an unsubscribed listener stops being called", () => {
   const stop = source.subscribe(() => { calls += 1; });
   publish(full());
   stop();
-  publish(full());
+  publish({ fresh: false });
   assert.equal(calls, 1);
 });
 
