@@ -198,6 +198,7 @@ class LinkRecoveryService:
         self._default_strategy = default_strategy
         self._attempted = False
         self._state_lock = Lock()
+        self._transport_revision = 0
         self._in_flight = False
         self._attempt_count = 0
         self._automatic_only = True
@@ -205,9 +206,12 @@ class LinkRecoveryService:
     # -- the latch -----------------------------------------------------------
 
     def observe_transport(self, present: bool) -> None:
-        """Re-arm when the eGPU goes away, so a replug earns a fresh offer."""
-        if not present:
-            with self._state_lock:
+        """A gap invalidates pending checks. Only confirmed absence rearms recovery."""
+        if present is True:
+            return
+        with self._state_lock:
+            self._transport_revision += 1
+            if present is False:
                 self._attempted = False
                 self._attempt_count = 0
                 self._automatic_only = True
@@ -284,6 +288,7 @@ class LinkRecoveryService:
                     False, "link_recovery.already_attempted", strategy=chosen.value
                 )
             self._in_flight = True
+            reserved_revision = self._transport_revision
         try:
             # Re-read authority after reservation, without holding the state lock
             # across discovery. Refusal has not spent a hardware attempt.
@@ -298,6 +303,12 @@ class LinkRecoveryService:
                         "link_recovery.observation_unavailable", strategy=chosen.value,
                     )
             with self._state_lock:
+                # Preflight ran unlocked. Even a brief detach invalidates its
+                # evidence. After this commit, restoration must run to completion.
+                if reserved_revision != self._transport_revision:
+                    return LinkRecoveryOutcome(
+                        False, "link_recovery.transport_changed", strategy=chosen.value,
+                    )
                 self._attempted = True
                 self._attempt_count += 1
                 self._automatic_only = self._automatic_only and automatic
