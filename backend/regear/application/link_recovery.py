@@ -205,7 +205,7 @@ class LinkRecoveryService:
 
     # -- the latch -----------------------------------------------------------
 
-    def observe_transport(self, present: bool) -> None:
+    def observe_transport(self, present: bool | None) -> None:
         """A gap invalidates pending checks. Only confirmed absence rearms recovery."""
         if present is True:
             return
