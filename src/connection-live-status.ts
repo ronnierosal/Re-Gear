@@ -4,7 +4,7 @@ export type LiveStatus = { phase: "checking" | "switching" | "complete"; connect
   /** Last observed readiness and automatic-dock stages, as reported. Presentation only. */
   stage?: string; automaticStage?: string; detectionInterrupted?: boolean;
   /** Bounded recovery progress; never proof of GPU/link/display readiness. */
-  recoveryStage?: "settling" | "started" | "trained" };
+  recoveryStage?: "settling" | "started" | "trained" | "paused" };
 
 function detectedGpuName(payload: SnapshotPayload | null, fresh: boolean): string | undefined {
   if (!fresh) return undefined;
@@ -47,8 +47,13 @@ export function connectionLiveStatus(payload: ConnectionSnapshot | null, automat
   const rows = Object.entries(names).map(([key, label]) => ({label, state: (!fresh ? "waiting" : (key === "idle" ? payload?.snapshot.game_state === "idle" && c?.checks?.idle === true : c?.checks?.[key as keyof typeof names] === true) ? "ready" : blocked || key === "idle" && payload?.snapshot.game_state === "running" ? "blocked" : "waiting") as Light}));
   rows.push({label: "Previous result cleared", state: !fresh || !journal ? "waiting" : journal === "journal.idle" ? "ready" : "blocked"});
   const all = fresh && c?.stage === "ready_idle" && rows.every(row => row.state === "ready");
-  const switching = fresh && automatic?.stage === "switching";
-  const docked = fresh && automatic?.stage === "docked" && payload?.inference.mode === "docked_egpu";
+  // The automatic stage is read separately. An interrupted startup cannot
+  // report success or start the popup's automatic dismissal timer.
+  const dropped = c?.stage === "link_training_failed" && c.code === "connection.transport_dropped_before_pci";
+  const needsRemoval = c?.stage === "action_required" && c.code === "connection.verified_absence_required";
+  const detectionInterrupted = dropped || needsRemoval;
+  const switching = fresh && !detectionInterrupted && automatic?.stage === "switching";
+  const docked = fresh && !detectionInterrupted && automatic?.stage === "docked" && payload?.inference.mode === "docked_egpu";
   const recovery = automatic?.recovery;
   const recoveryDecision = recovery?.schema_version === 1 && recovery.enabled === true
     && typeof recovery.code === "string" && typeof recovery.decision_code === "string"
@@ -58,6 +63,8 @@ export function connectionLiveStatus(payload: ConnectionSnapshot | null, automat
   const beforeGpu = fresh && connected && c?.checks?.gpu !== true
     && ["waiting_for_pci", "transport_detected"].includes(c?.stage ?? "");
   const recoveryStage = !beforeGpu ? undefined
+    : ["automatic_recovery.admission_inhibited", "link_recovery.transport_changed",
+       "link_recovery.game_running", "link_recovery.game_unknown"].includes(recoveryDecision) ? "paused"
     : recoveryDecision === "automatic_recovery.settling" ? "settling"
     : recoveryDecision === "automatic_recovery.started" ? "started"
     : recoveryDecision === "link_recovery.trained" ? "trained"
@@ -73,8 +80,6 @@ export function connectionLiveStatus(payload: ConnectionSnapshot | null, automat
     && c.code === "connection.session_integration_unprepared";
   const sessionUnavailable = fresh && c?.stage === "waiting_for_session"
     && c.code === "connection.session_unavailable";
-  const dropped = c?.stage === "link_training_failed" && c.code === "connection.transport_dropped_before_pci";
-  const needsRemoval = c?.stage === "action_required" && c.code === "connection.verified_absence_required";
   const blockerDetail = dropped ? "USB4 interrupted · Recovery paused"
     : needsRemoval ? "Recovery paused · Check eGPU diagnostics"
     : setupRequired ? "Display setup required — open Re-Gear Diagnostics"
@@ -88,12 +93,13 @@ export function connectionLiveStatus(payload: ConnectionSnapshot | null, automat
     ? savedTvGuidance(payload?.saved_tv) : undefined;
   const detail = blockerDetail ?? tvGuidance
     ?? delayMessage ?? (c?.stage === "timed_out" ? "Taking longer than expected—still checking" : waiting[c?.stage ?? ""]);
-  const recoveryTitle = recoveryStage === "settling" ? "Preparing eGPU link recovery"
+  const recoveryTitle = recoveryStage === "paused" ? "Recovery paused"
+    : recoveryStage === "settling" ? "Preparing eGPU link recovery"
     : recoveryStage === "started" ? "Recovering eGPU link"
     : recoveryStage === "trained" ? "eGPU link recovered — waiting for GPU" : undefined;
   return {phase: docked ? "complete" : switching ? "switching" : "checking", connected, displayPending: fresh && c?.stage === "ready_display_pending", expiresAt: fresh ? Date.now() + Math.max(0, 15000 - Math.max(snapshotAge, c?.checks_age_ms ?? 15000)) : 0, seconds: Math.floor((c?.window_age_ms ?? 0) / 1000), rows,
     title: !fresh ? "Waiting for a fresh status update" : switching ? "Switching to TV — checking picture and audio" : docked ? "TV transition reported complete" : all ? automatic?.enabled ? "Ready — waiting for automatic switch" : "Ready to switch to TV" : blockerDetail ?? recoveryTitle ?? detail ?? "Checking connection readiness",
-    detectionInterrupted: dropped || needsRemoval,
+    detectionInterrupted,
     gpuName: connected && c?.checks?.gpu === true ? detectedGpuName(payload, fresh) : undefined,
     canSwitch: all && automatic?.enabled === false,
     stage: typeof c?.stage === "string" ? c.stage : undefined,

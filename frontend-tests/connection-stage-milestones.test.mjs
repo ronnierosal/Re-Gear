@@ -299,6 +299,18 @@ test("interrupted startup explains the pause without claiming GPU detection", ()
       ["action_required", "connection.verified_absence_required"]]) {
     const p = {snapshot:{observed_at:new Date().toISOString(), game_state:"idle"},
       inference:{mode:"portable"}, connection_readiness:{stage, code, checks_age_ms:0, checks:{gpu:false}}};
+    for (const automaticStage of ["observing", "switching", "docked"]) {
+      // Readiness, inference and automatic docking come from separate reads.
+      p.inference.mode = automaticStage === "docked" ? "docked_egpu" : "portable";
+      const automatic = {enabled:true, stage:automaticStage};
+      const current = connectionLiveStatus(p, automatic, "journal.idle");
+      const progress = view(current);
+      assert.equal(current.phase, "checking", stage + " / " + automaticStage);
+      assert.equal(progress.milestones.complete, false);
+      assert.equal(progress.milestones.observedDone, 0);
+      assert.match(progress.milestones.currentDetail, /Step 1 of 5 · (USB4 interrupted|Recovery paused)/);
+      assert.equal(current.canSwitch, false);
+    }
     const live = connectionLiveStatus(p, {enabled:false}, "journal.idle");
     const model = view(live);
     assert.equal(model.milestones.attention, true);
@@ -309,4 +321,34 @@ test("interrupted startup explains the pause without claiming GPU detection", ()
     p.connection_readiness.checks_age_ms = 15000;
     assert.equal(view(connectionLiveStatus(p, null, "journal.idle")).deviceLabel, "eGPU status unavailable");
   }
+});
+
+test("a late refusal pauses recovery without inventing a current game or a failed link", () => {
+  const p = {snapshot:{observed_at:new Date().toISOString(), game_state:"idle"},
+    inference:{mode:"portable"}, connection_readiness:{stage:"waiting_for_pci", window_age_ms:65000,
+      checks_age_ms:0, checks:{gpu:false, idle:true}}};
+  const recovery = {schema_version:1, enabled:true, code:"automatic_recovery.enabled", decision_code:""};
+  const read = () => connectionLiveStatus(p, {enabled:true, stage:"observing", recovery}, "journal.idle");
+  for (const code of ["automatic_recovery.admission_inhibited", "link_recovery.game_running",
+      "link_recovery.game_unknown", "link_recovery.transport_changed"]) {
+    recovery.decision_code = code;
+    const current = read(), model = view(current);
+    assert.equal(model.detail, "Recovery paused");
+    assert.equal(model.milestones.currentDetail, "Step 1 of 5 · Recovery paused");
+    assert.equal(model.milestones.slowNotice, undefined);
+    assert.equal(model.delayNotice, undefined);
+    assert.equal(current.canSwitch, false);
+    assert.equal(current.detectionInterrupted, false);
+  }
+  p.snapshot.game_state = "running";
+  assert.equal(read().title, "Close the game to continue");
+  p.snapshot.game_state = "idle";
+  p.connection_readiness.checks_age_ms = 15000;
+  assert.equal(view(read()).detail, "Refreshing status");
+  p.connection_readiness.checks_age_ms = 0;
+  p.connection_readiness.stage = "waiting_for_driver";
+  assert.equal(read().title, "Waiting for GPU driver");
+  p.connection_readiness.stage = "waiting_for_pci";
+  recovery.enabled = false;
+  assert.equal(read().title, "Waiting for eGPU detection");
 });

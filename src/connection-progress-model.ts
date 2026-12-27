@@ -103,7 +103,7 @@ export function connectionMilestones(status: LiveStatus & {displayPending?: bool
     : known ? `Step ${activeStep + 1} of ${MILESTONE_LABELS.length} · ${reason}`
     : reason || "Checking connection";
   const slowNotice = fresh && !complete && !attention && !status.displayPending
-    && Number.isFinite(status.seconds) && status.seconds >= SLOW_NOTICE_SECONDS
+    && status.recoveryStage !== "paused" && Number.isFinite(status.seconds) && status.seconds >= SLOW_NOTICE_SECONDS
     ? "Slower than usual · Keep the eGPU connected" : undefined;
   const observedDone = activeStep < 0 ? 0 : Math.min(activeStep, MILESTONE_LABELS.length);
   const progressText = !fresh
@@ -137,7 +137,8 @@ export function connectionProgressViewModel(status: LiveStatus & {displayPending
   const connectedLabel = status.detectionInterrupted ? "eGPU unconfirmed"
     : status.stage === "transport_detected" || status.stage === "waiting_for_pci" ? "Looking for eGPU"
     : gpuReady ? `${status.gpuName ?? "eGPU"} detected` : "eGPU unconfirmed";
-  const delayNotice = fresh && !status.displayPending && !rows.some(row=>row.state === "blocked" || row.state === "error") && status.phase !== "complete" && Number.isFinite(status.seconds) && status.seconds >= 60
+  const delayNotice = fresh && !status.displayPending && status.recoveryStage !== "paused"
+    && !rows.some(row=>row.state === "blocked" || row.state === "error") && status.phase !== "complete" && Number.isFinite(status.seconds) && status.seconds >= 60
     ? status.seconds < 180
       ? "Taking longer than expected. Connection may take up to three minutes; completion is not guaranteed."
       : "Still waiting after three minutes. Check the connection and display status below. Keep the eGPU connected."
