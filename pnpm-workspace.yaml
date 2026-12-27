@@ -1,0 +1,5 @@
+# Retire deprecated glob, inflight and rimraf from Decky's build plugins.
+# Recheck both profiles and remove these overrides when the preset catches up.
+overrides:
+  '@decky/rollup@1.0.2>@rollup/plugin-commonjs': '28.0.9'
+  '@decky/rollup@1.0.2>rollup-plugin-delete': '3.0.2'

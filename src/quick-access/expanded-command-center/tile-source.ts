@@ -24,11 +24,10 @@ import {offlineTabTiles} from "./offline-tab";
  * STABLE IDENTITY IS A CORRECTNESS REQUIREMENT, not an optimisation. The native
  * adapter consumes this through `useSyncExternalStore`, which compares the
  * value it is given by reference. If `read()` built a fresh object per call,
- * React would re-render without end. So the cached view is replaced only when
- * `publish` is called, and a test pins it.
+ * React would re-render without end. Keep the cached view until a tile changes.
  */
 
-import type { Tab, Tile } from "./model";
+import { tabs, type Tab, type Tile } from "./model";
 import { egpuTiles, performanceTiles, controllerTiles, controllerSummaryTile, evidenceTone } from "./tiles";
 import type { Evidence } from "../modules/egpu-presentation";
 import type { EgpuPresentation } from "../modules/egpu-presentation";
@@ -274,8 +273,33 @@ export function buildTiles(readings: Readings): TileView {
 }
 
 
+function sameTile(a: Tile, b: Tile): boolean {
+  return a === b || (
+    a.id === b.id && a.title === b.title && a.value === b.value &&
+    a.detail === b.detail && a.tone === b.tone && a.wide === b.wide &&
+    a.empty === b.empty && a.layoutKey === b.layoutKey &&
+    a.artworkControlId === b.artworkControlId &&
+    a.widget?.primary === b.widget?.primary &&
+    a.widget?.secondary === b.widget?.secondary &&
+    a.widget?.grade === b.widget?.grade
+  );
+}
+
+/** Compare the complete presentation, including tile order for navigation. */
+export function sameTileView(a: TileView, b: TileView): boolean {
+  for (const tab of tabs) {
+    const left = a[tab], right = b[tab];
+    if (left === right) continue;
+    if (!left || !right || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!sameTile(left[i], right[i])) return false;
+    }
+  }
+  return true;
+}
+
 export type TileSource = {
-  /** Current tiles. Never throws. Stable by reference between publishes. */
+  /** Current tiles. Never throws. Stable by reference until the view changes. */
   read(): TileView;
   /** Register a listener; returns its own unsubscribe. */
   subscribe(listener: () => void): () => void;
@@ -283,7 +307,7 @@ export type TileSource = {
 
 export type TilePublisher = {
   source: TileSource;
-  /** Replace the view and notify. Called by the panel that owns the readings. */
+  /** Rebuild on every reading and notify only when the view changes. */
   publish(readings: Readings): void;
 };
 
@@ -301,7 +325,10 @@ export function createTilePublisher(initial?: Readings): TilePublisher {
       },
     },
     publish(readings) {
-      view = buildTiles(readings);
+      // Run all freshness gates even when the panel reuses the same payload.
+      const next = buildTiles(readings);
+      if (sameTileView(view, next)) return;
+      view = next;
       // A listener that throws must not stop the others being told.
       for (const listener of [...listeners]) {
         try { listener(); } catch { /* the consumer owns its own failure */ }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const source = readFileSync(new URL("../src/quick-access/expanded-command-center/model.ts", import.meta.url), "utf8");
@@ -60,7 +61,7 @@ test("demo rendering import graph cannot reach backend or native runtime", () =>
       if (next) visit(next);
     }
   }
-  visit(new URL("../src/quick-access/expanded-command-center/shell.tsx", import.meta.url).pathname.replace(/^\/(\w:)/, "$1"));
+  visit(fileURLToPath(new URL("../src/quick-access/expanded-command-center/shell.tsx", import.meta.url)));
 });
 
 const testActionsJs = ts.transpileModule(readFileSync(new URL("../src/quick-access/expanded-command-center/test-build-actions.ts", import.meta.url), "utf8"), {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText

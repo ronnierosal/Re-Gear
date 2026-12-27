@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -220,18 +221,47 @@ class TaskTests(unittest.TestCase):
             api.assert_called_once_with("pulls?state=open&per_page=100&page=1")
 
     def test_workflow_never_checks_out_pr_head_or_interpolates_inputs(self):
-        root = Path(__file__).parents[1]
+        workflows = Path(__file__).parents[1] / ".github/workflows"
         for name in ["agent-coordination.yml", "coordination-gate.yml"]:
-            text = (root / ".github/workflows" / name).read_text()
-            self.assertIn("github.event.repository.default_branch", text)
-            self.assertNotIn("github.event.pull_request.head", text)
-            self.assertNotIn("${{ inputs.", text)
-            self.assertIn("persist-credentials: false", text)
+            with self.subTest(workflow=name):
+                text = (workflows / name).read_text()
+                self.assertIn("ref: ${{ github.event.repository.default_branch }}", text)
+                self.assertNotIn("github.event.pull_request.head", text)
+                self.assertNotIn("${{ inputs.", text)
+                self.assertIn("persist-credentials: false", text)
+                self.assertIn("group: github-task-record-writer", text)
+                steps = [line.strip() for line in text.splitlines()
+                         if line.strip().startswith(("uses:", "- uses:"))]
+                self.assertEqual(len(steps), 1)
+                self.assertRegex(steps[0], r"^- uses: actions/checkout@[0-9a-f]{40}(?: #.*)?$")
+
+    def test_pr_signal_has_no_write_access_or_checkout(self):
+        workflows = Path(__file__).parents[1] / ".github/workflows"
+        gate = (workflows / "coordination-gate.yml").read_text()
+        self.assertNotIn("pull_request_target:", gate)
+        signal = (workflows / "coordination-signal.yml").read_text()
+        self.assertIn("permissions: {}", signal)
+        self.assertEqual(signal.count("permissions:"), 1)
+        self.assertNotIn("uses:", signal)
+        self.assertNotIn("${{", signal)
+        self.assertIn("  pull_request:", signal)
+        self.assertIn("  workflow_run:", gate)
+        self.assertIn("    workflows: [Coordination PR signal]", gate)
+        self.assertIn("name: Coordination PR signal", signal)
+        self.assertIn("    types: [completed]", gate)
+        self.assertNotIn("github.event.workflow_run.", gate)
+        self.assertNotIn("issues: write", gate)
+        self.assertIn("run: python3 scripts/github_coordination.py gate-event", gate)
 
     def test_closing_duplicate_pr_refreshes_surviving_status(self):
-        text = (Path(__file__).parents[1] / ".github/workflows/coordination-gate.yml").read_text()
-        pr_events = text.split("pull_request_target:", 1)[1].split("issues:", 1)[0]
-        self.assertIn("closed", pr_events)
+        signal = Path(__file__).parents[1] / ".github/workflows/coordination-signal.yml"
+        activities = next(line for line in signal.read_text().splitlines()
+                          if line.strip().startswith("types:"))
+        names = activities.partition("[")[2].partition("]")[0].split(",")
+        self.assertCountEqual([name.strip() for name in names], [
+            "opened", "synchronize", "reopened", "edited", "closed",
+            "ready_for_review", "converted_to_draft",
+        ])
 
     def test_hardware_queue_checks_live_pr_revision(self):
         candidate = record(status="hardware-required", hardware="required", software=ev(), review=ev(reviewer="other"))
@@ -378,6 +408,25 @@ class PublicationTests(unittest.TestCase):
                 r = dict(self.records)[int(path.split('/')[1])]
                 return {'state': 'open', 'labels': [{'name': 'agent-task'}], 'body': '```regear-task\n'+json.dumps(r)+'\n```'}
             raise AssertionError(path)
+
+    def test_gate_event_uses_live_inventory_after_duplicate_closes(self):
+        fake = self.Fake()
+        fake.pulls.append(pr(number=14))
+        c.refresh(fake)
+        self.assertEqual(fake.statuses[HEAD][0]["state"], "failure")
+        fake.pulls.pop()
+        fake.posts.clear()
+        # The completed signal is only a wakeup, even if its metadata is stale.
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event.json"
+            event.write_text(json.dumps({"workflow_run": {
+                "head_sha": "f" * 40, "conclusion": "failure", "pull_requests": [{"number": 14}],
+            }}))
+            with patch.dict(c.os.environ, GITHUB_ACTIONS="true", GITHUB_EVENT_PATH=str(event)), \
+                    patch("sys.argv", ["github_coordination.py", "gate-event", "--repo", "owner/repo"]), \
+                    patch.object(c, "GitHub", return_value=fake):
+                c.main()
+        self.assertEqual([(sha, value["state"]) for sha, value in fake.posts], [(HEAD, "success")])
 
     def test_rejected_pending_is_not_attempted_and_full_validation_runs(self):
         fake = self.Fake(fail={(HEAD, 'pending')})

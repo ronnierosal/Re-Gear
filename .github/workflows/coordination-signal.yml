@@ -1,0 +1,12 @@
+name: Coordination PR signal
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, closed, ready_for_review, converted_to_draft]
+
+# A notification only. The default-branch gate reads the current PR inventory.
+permissions: {}
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Request coordination refresh"
