@@ -63,6 +63,11 @@ class ConnectionReadinessObservation:
     def __post_init__(self) -> None:
         if not self.sample_id:
             raise ValueError("connection readiness sample identity is required")
+        # All consumers, including the service and scheduler, must see the
+        # same incomplete observation. A truthy flag is not proof of removal.
+        if type(self.transport_present) is not bool or type(self.transport_absent_verified) is not bool:
+            object.__setattr__(self, "transport_present", False)
+            object.__setattr__(self, "transport_absent_verified", False)
         if self.transport_present and not self.transport_identity:
             raise ValueError("present transport requires an opaque identity")
         if self.transport_present and self.transport_absent_verified:

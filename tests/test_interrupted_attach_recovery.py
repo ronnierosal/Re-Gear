@@ -1,6 +1,8 @@
 """Interrupted USB4 startup must stay blocked until verified removal."""
+import asyncio
 import unittest
 
+from tests import test_automatic_recovery_lifecycle as fixtures
 from tests.test_connection_readiness import ConnectionReadinessLifecycle, ConnectionReadinessObservation
 
 
@@ -61,3 +63,52 @@ class InterruptedAttachTests(unittest.TestCase):
         self.assertEqual(lifecycle.status().code, "connection.transport_unknown")
         self.assertEqual(lifecycle.status().topology_samples, 0)
         self.assertFalse(lifecycle.requires_verified_absence)
+
+    def test_ambiguous_removal_cannot_replenish_either_recovery_budget(self):
+        case = fixtures.AutomaticRecoveryLifecycleTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        plugin = case.plugin
+        plugin._connection_readiness = ConnectionReadinessLifecycle(lambda: case.state.now)
+        del plugin._observe_connection_readiness  # Exercise the real observation and dispatch paths.
+        case.topology.g1_identity = ""
+        case.topology.driver_ready = case.topology.link_applicable = case.topology.hdmi_ready = False
+        plugin._link_recovery, _ = fixtures.service(case.commands, [], watch=0)
+
+        async def poll(now, present=True, absent=False):
+            case.state.now = now
+            case.current.sample_id = str(now)
+            case.topology.transport_present = present
+            case.topology.transport_absent_verified = absent
+            case.topology.transport_identity = "transport:known" if present else ""
+            await plugin._observe_connection_readiness(case.current)
+            await plugin._maybe_automatic_link_recovery(case.current, True)
+
+        async def replay():
+            await poll(0, False, True)
+            for now in (1, 11, 12, 22):
+                await poll(now)
+            self.assertEqual(case.commands.calls, [fixtures.RESTART, fixtures.RESTART])
+            # An incomplete read must not manufacture a new attachment for any
+            # consumer, even when a flag looks truthy or falsy in Python.
+            for now, pair in enumerate(((False, 1), (None, True), (False, "unknown"),
+                                        (0, True), (1, False)), 23):
+                with self.subTest(flags=pair):
+                    await poll(now, *pair)
+                    observed = plugin._last_readiness_observation
+                    self.assertIs(observed.transport_present, False)
+                    self.assertIs(observed.transport_absent_verified, False)
+                    self.assertTrue(plugin._connection_readiness.requires_verified_absence)
+                    self.assertTrue(plugin._link_recovery.attempted)
+                    self.assertEqual(plugin._automatic_link_recovery.attempts, 2)
+            await poll(28)
+            await poll(38)
+            self.assertEqual(len(case.commands.calls), 2)
+            await poll(39, False, True)
+            self.assertFalse(plugin._link_recovery.attempted)
+            self.assertEqual(plugin._automatic_link_recovery.attempts, 0)
+            await poll(40)
+            await poll(50)
+            self.assertEqual(case.commands.calls, [fixtures.RESTART] * 3)
+
+        asyncio.run(replay())
