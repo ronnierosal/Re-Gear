@@ -250,6 +250,7 @@ class LinkRecoveryService:
         strategy: LinkRecoveryStrategy | str | None = None,
         automatic: bool = False,
         preflight: Callable[[], str] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> LinkRecoveryOutcome:
         """Disturb the session by the chosen strategy and watch for the link.
 
@@ -259,6 +260,11 @@ class LinkRecoveryService:
         refused before anything runs costs nothing, because nothing happened.
         Manual callers get one attempt. The automatic scheduler may request two,
         but cannot extend a manual attempt or overlap any in-flight operation.
+
+        The optional on_dispatch hook commits scheduler accounting after all
+        vetoes, under the same lock as the service counter. It must be a
+        nonblocking state update with no I/O or calls back into this service.
+        Raising aborts the request before the command or service charge.
         """
         selected = self._default_strategy if strategy is None else strategy
         try:
@@ -309,6 +315,8 @@ class LinkRecoveryService:
                     return LinkRecoveryOutcome(
                         False, "link_recovery.transport_changed", strategy=chosen.value,
                     )
+                if on_dispatch is not None:
+                    on_dispatch()
                 self._attempted = True
                 self._attempt_count += 1
                 self._automatic_only = self._automatic_only and automatic

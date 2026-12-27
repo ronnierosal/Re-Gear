@@ -196,6 +196,44 @@ class RecoveryPreflightTests(unittest.TestCase):
         self.assertTrue(svc.recover(USER, preflight=admitted).ok)
         self.assertEqual(commands.calls, [RESTART])
 
+    def test_dispatch_accounting_runs_only_after_all_vetoes_and_before_the_command(self):
+        commands = FakeCommands(failing={RESTART})
+        svc, _ = service(commands, [], watch=0)
+        charged = []
+
+        def account():
+            charged.append(len(commands.calls))
+
+        def stale():
+            svc.observe_transport(False)
+            return ""
+
+        for preflight in (stale, lambda: "link_recovery.game_running"):
+            denied = svc.recover(USER, automatic=True, preflight=preflight, on_dispatch=account)
+            self.assertFalse(denied.ok)
+            self.assertEqual(charged, [])
+            self.assertEqual(commands.calls, [])
+
+        for _ in range(3):
+            svc.recover(USER, automatic=True, preflight=lambda: "", on_dispatch=account)
+        # Each failed restart gets one restore. Neither the restore nor a
+        # subsequent budget refusal consumes a separate scheduler attempt.
+        self.assertEqual(charged, [0, 2])
+        self.assertEqual(commands.calls, [RESTART] * 4)
+
+    def test_failed_dispatch_accounting_releases_without_issuing_a_command(self):
+        commands = FakeCommands()
+        svc, _ = service(commands, [True])
+
+        def unavailable():
+            raise RuntimeError("scheduler declined")
+
+        with self.assertRaises(RuntimeError):
+            svc.recover(USER, automatic=True, preflight=lambda: "", on_dispatch=unavailable)
+        self.assertFalse(svc.attempted)
+        self.assertEqual(commands.calls, [])
+        self.assertTrue(svc.recover(USER).ok)
+
     def test_uncertain_presence_interrupts_preflight_without_replenishing_attempts(self):
         for present in (None, 0, "", 1):
             with self.subTest(present=present):
