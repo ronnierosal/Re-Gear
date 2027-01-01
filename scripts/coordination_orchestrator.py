@@ -3,6 +3,8 @@
 Uses the current canonical parser/client unchanged. This is not a reconciler,
 writer, reviewer router, worker launcher, hardware runner or merge driver. The
 only CLI is `next`: JSON suggestions, never execution or claim acceptance.
+Use `next --explain` for observed blockers/evidence and owner WIP facts; the
+additional report never changes selection or certifies review/merge/hardware.
 No workflow installs or calls this module. Existing gates remain authoritative.
 """
 
@@ -100,6 +102,7 @@ def gather_rows(github, with_faults=True):
             row["faults"].append("multiple open PRs for task")
         if with_faults and pr is not None and record["status"] in gc.ACTIVE:
             detail = github.api(f"pulls/{pr['number']}")
+            row["observed_pr_holds"] = sorted(HOLD_LABELS & {l["name"] for l in detail.get("labels", [])})
             try:
                 gc.require(gc.task_number(detail.get("body")) == issue["number"], "PR linkage changed")
                 gc.require(detail.get("state") == "open", "PR is no longer open")
@@ -109,7 +112,8 @@ def gather_rows(github, with_faults=True):
                            "candidate repository changed")
                 gc.require(all(isinstance(detail[side]["sha"], str) and gc.SHA.fullmatch(detail[side]["sha"])
                                for side in ("head", "base")), "invalid candidate revisions")
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError) as exc:
+                row["identity_diagnostic"] = str(exc) if isinstance(exc, ValueError) else "fresh PR evidence incomplete"
                 row["pr"] = None
                 row["faults"].append("fresh PR identity or linkage unavailable")
                 rows.append(row)
@@ -177,16 +181,54 @@ def next_actions(agent, session, tasks):
     return work
 
 
+def discovery_report(agent, session, tasks):
+    """Describe the same discovery snapshot without interpreting it as acceptance.
+
+    Keep policy in next_actions. Observations expose existing facts, not a new
+    queue, blocker state machine, reviewer assignment or merge eligibility gate.
+    Missing/invalid candidate identity is retained as unknown, never repaired.
+    """
+    mine = [t for t in tasks if t["record"]["owner"] == session]
+    observations = []
+    for task in sorted(tasks, key=lambda t: t["number"]):
+        record, pr = task["record"], task.get("pr")
+        candidate = None if pr is None else dict(pr=pr["number"], head=pr["head"]["sha"],
+                                               base=pr["base"]["sha"], base_ref=pr["base"]["ref"],
+                                               draft=pr.get("draft", False))
+        evidence = {}
+        for name in ("software", "review", "hardware_evidence"):
+            item = record.get(name)
+            evidence[name] = None if item is None else dict(
+                result=item.get("result"), head=item.get("head"), base=item.get("base"),
+                reviewer=item.get("reviewer") if name == "review" else None,
+                matches_candidate=(None if candidate is None else
+                                   item.get("head") == candidate["head"] and item.get("base") == candidate["base"]))
+        observations.append(dict(task=task["number"], owner=record["owner"], agent=record["agent"],
+                                 status=record["status"], change_class=record["class"], hardware=record["hardware"],
+                                 holds=sorted(HOLD_LABELS.intersection(task["labels"]) | set(task.get("observed_pr_holds", []))),
+                                 identity_diagnostic=task.get("identity_diagnostic"),
+                                 faults=list(task.get("faults", [])), candidate=candidate,
+                                 checks=task.get("checks"), behind_by=task.get("behind_by"), evidence=evidence))
+    return dict(read_only=True, actions=next_actions(agent, session, tasks),
+                wip=dict(implementing=sum(t["record"]["status"] in IMPLEMENTING for t in mine),
+                         waiting=sum(t["record"]["status"] in gc.ACTIVE - IMPLEMENTING for t in mine)),
+                observations=observations)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["next"])
     parser.add_argument("--repo", required=True)
     parser.add_argument("--agent", required=True, choices=["codex-cloud", "codex-local", "claude"])
     parser.add_argument("--session", required=True)
+    parser.add_argument("--explain", action="store_true",
+                        help="include read-only candidate, hold, evidence and owner WIP facts; actions stay unchanged")
     args = parser.parse_args()
     gc.require(gc.ID.fullmatch(args.session), "valid owner session required")
     github = gc.GitHub(args.repo)
-    print(json.dumps(next_actions(args.agent, args.session, gather_rows(github)), indent=2))
+    rows = gather_rows(github)
+    result = discovery_report(args.agent, args.session, rows) if args.explain else next_actions(args.agent, args.session, rows)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

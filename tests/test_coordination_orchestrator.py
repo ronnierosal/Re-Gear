@@ -94,6 +94,84 @@ class DiscoveryTests(unittest.TestCase):
         self.assertTrue(f.calls)
         self.assertEqual({"GET"}, {method for method, _ in f.calls})
 
+    def cli(self, fake, explain=False):
+        output = io.StringIO()
+        args = ["discovery", "next", "--repo", "owner/repo", "--agent", "codex-cloud", "--session", OWNER]
+        if explain:
+            args.append("--explain")
+        with patch.object(o.gc, "GitHub", return_value=fake), patch.object(o.sys, "argv", args), \
+                patch("sys.stdout", output):
+            o.main()
+        self.assertEqual({"GET"}, {method for method, _ in fake.calls})
+        return json.loads(output.getvalue())
+
+    def test_explain_blocked_owner_without_inventing_work_or_dropping_wip(self):
+        f = FakeGitHub(record(status="blocked"))
+        f.labels.append({"name": "merge-hold"})
+        value = self.cli(f, explain=True)
+        self.assertEqual(value["actions"], [])
+        self.assertTrue(value["read_only"])
+        self.assertEqual(value["wip"], {"implementing": 0, "waiting": 1})
+        [observation] = value["observations"]
+        self.assertEqual((observation["task"], observation["owner"], observation["status"]), (7, OWNER, "blocked"))
+        self.assertEqual(observation["holds"], ["merge-hold"])
+
+    def test_explain_keeps_default_actions_and_exact_pair(self):
+        baseline = self.cli(FakeGitHub(checks=[run(n, "failure") for n in o.REQUIRED_CHECKS]))
+        explained = self.cli(FakeGitHub(checks=[run(n, "failure") for n in o.REQUIRED_CHECKS]), explain=True)
+        self.assertEqual(explained["actions"], baseline)
+        self.assertEqual(explained["observations"][0]["candidate"],
+                         {"pr": 12, "head": HEAD, "base": BASE, "base_ref": "main", "draft": False})
+        self.assertEqual(explained["observations"][0]["checks"]["state"], "failure")
+
+    def test_explain_stale_evidence_and_hardware_are_facts_not_acceptance(self):
+        r = record(status="software-validated", hardware="required", **{"class": "C"})
+        r["review"] = dict(result="PASS", head="c" * 40, base=BASE, reviewer="separate-reviewer", url="https://example.org/review")
+        value = self.cli(FakeGitHub(r, pull(draft=True)), explain=True)
+        self.assertEqual(value["actions"], [])
+        [facts] = value["observations"]
+        self.assertEqual(facts["hardware"], "required")
+        self.assertEqual(facts["evidence"]["software"]["matches_candidate"], True)
+        self.assertEqual(facts["evidence"]["review"]["matches_candidate"], False)
+        self.assertIsNone(facts["evidence"]["hardware_evidence"])
+        self.assertNotIn("merge_ready", facts)
+
+    def test_explain_matching_evidence_does_not_certify_self_review_or_integration(self):
+        r = record(status="software-validated")
+        r["review"] = dict(result="PASS", head=HEAD, base=BASE, reviewer=OWNER, url="https://example.org/review")
+        value = self.cli(FakeGitHub(r), explain=True)
+        self.assertEqual(value["actions"], [])
+        facts = value["observations"][0]
+        self.assertTrue(facts["evidence"]["review"]["matches_candidate"])
+        self.assertEqual(facts["evidence"]["review"]["reviewer"], OWNER)
+        self.assertNotIn("merge_ready", facts)
+        self.assertNotIn("review_accepted", facts)
+
+    def test_explain_pending_checks_do_not_turn_failure_into_repair(self):
+        checks = [run(n) for n in o.REQUIRED_CHECKS] + [run("earlier", "failure"), run("rerun", None, "in_progress")]
+        value = self.cli(FakeGitHub(checks=checks, behind=1), explain=True)
+        self.assertEqual(value["actions"], [])
+        self.assertEqual(value["observations"][0]["checks"]["state"], "pending")
+
+    def test_explain_stacked_or_ambiguous_candidate_preserves_refusal(self):
+        for f in (FakeGitHub(pr=pull(base=dict(ref="stack", sha=BASE, repo=dict(full_name="owner/repo")))) , FakeGitHub()):
+            if f.pull["base"]["ref"] == "main":
+                f.list_pulls.append(pull(number=13))
+            value = self.cli(f, explain=True)
+            self.assertEqual(value["actions"], [])
+            self.assertIsNone(value["observations"][0]["candidate"])
+            self.assertTrue(value["observations"][0]["faults"])
+
+    def test_explain_retains_observed_hold_and_reason_for_rejected_stack(self):
+        f = FakeGitHub(pr=pull(labels=[{"name": "merge-hold"}],
+                              base=dict(ref="stack", sha=BASE, repo=dict(full_name="owner/repo"))))
+        value = self.cli(f, explain=True)
+        self.assertEqual(value["actions"], [])
+        facts = value["observations"][0]
+        self.assertIsNone(facts["candidate"])
+        self.assertEqual(facts["holds"], ["merge-hold"])
+        self.assertEqual(facts["identity_diagnostic"], "candidate is stacked")
+
     def test_stale_base_and_conflicts_route_completed_ci_only(self):
         for status in ("pr-open", "software-validated", "ready-to-merge"):
             f = FakeGitHub(record(status=status), behind=1)
