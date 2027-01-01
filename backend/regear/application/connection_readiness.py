@@ -63,6 +63,11 @@ class ConnectionReadinessObservation:
     def __post_init__(self) -> None:
         if not self.sample_id:
             raise ValueError("connection readiness sample identity is required")
+        # All consumers, including the service and scheduler, must see the
+        # same incomplete observation. A truthy flag is not proof of removal.
+        if type(self.transport_present) is not bool or type(self.transport_absent_verified) is not bool:
+            object.__setattr__(self, "transport_present", False)
+            object.__setattr__(self, "transport_absent_verified", False)
         if self.transport_present and not self.transport_identity:
             raise ValueError("present transport requires an opaque identity")
         if self.transport_present and self.transport_absent_verified:
@@ -103,10 +108,32 @@ class ConnectionReadinessLifecycle:
     def status(self) -> ConnectionReadinessStatus:
         return self._status
 
-    def update(self, observation: ConnectionReadinessObservation) -> ConnectionReadinessStatus:
-        now = self._clock()
+    @property
+    def requires_verified_absence(self) -> bool:
+        """A pre-PCI transport failure blocks retries until confirmed removal."""
+        return self._failure_requires_absence
 
-        if observation.transport_absent_verified:
+    def observe_transport_gap(self) -> ConnectionReadinessStatus:
+        """A partial probe may interrupt startup, never prove removal or rearm it."""
+        now = self._clock()
+        self._reset_stability()
+        self._last_sample_id = ""
+        if self._started_at is not None and not self._g1_identity:
+            self._failure_requires_absence = True
+            self._status = self._make_status(
+                ConnectionReadinessStage.LINK_TRAINING_FAILED,
+                "connection.transport_dropped_before_pci",
+                now,
+            )
+        elif self._started_at is not None:
+            self._status = self._make_status(
+                ConnectionReadinessStage.ACTION_REQUIRED,
+                "connection.transport_unknown", now,
+            )
+        return self._status
+
+    def update(self, observation: ConnectionReadinessObservation) -> ConnectionReadinessStatus:
+        if observation.transport_absent_verified is True and observation.transport_present is False:
             self._reset_window()
             self._failure_requires_absence = False
             self._status = self._make_status(
@@ -114,23 +141,10 @@ class ConnectionReadinessLifecycle:
             )
             return self._status
 
-        if not observation.transport_present:
-            self._reset_stability()
-            self._last_sample_id = ""
-            if self._started_at is not None and not self._g1_identity:
-                self._failure_requires_absence = True
-                self._status = self._make_status(
-                    ConnectionReadinessStage.LINK_TRAINING_FAILED,
-                    "connection.transport_dropped_before_pci",
-                    now,
-                )
-            elif self._started_at is not None:
-                self._status = self._make_status(
-                    ConnectionReadinessStage.ACTION_REQUIRED,
-                    "connection.transport_unknown", now,
-                )
-            return self._status
+        if observation.transport_present is not True:
+            return self.observe_transport_gap()
 
+        now = self._clock()
         if self._failure_requires_absence:
             self._status = self._make_status(
                 ConnectionReadinessStage.ACTION_REQUIRED,
