@@ -42,3 +42,30 @@ test('native adapter projects one guarded display target and only Resolution is 
   assert.match(nativeSource,/tile\.id==="switch-handheld"\?displayTarget:tile/);
   assert.deepEqual(projection.unavailableTestActions,{"switch-handheld":"Display integration pending",resolution:"Display integration pending"});
 });
+
+test('runtime updates reuse the action view only for the same tile snapshot', t => {
+  const source = Object.freeze({
+    ...input,
+    egpu: [{ ...input.egpu[0], value: 'Link up', detail: 'Current' }],
+  });
+  const views = new Set(Array.from({ length: 100 }, () => projection.testBuildTiles(source)));
+  t.diagnostic(`Action views for 100 reads of one tile snapshot = ${views.size}`);
+  assert.equal(views.size, 1);
+  const [current] = views;
+  const status = view => view.egpu.find(tile => tile.id === 'egpu');
+  assert.equal(status(current).value, 'Link up');
+
+  const expired = projection.testBuildTiles(input);
+  assert.equal(status(expired).value, 'Unavailable');
+  assert.doesNotMatch(status(expired).detail, /Link up/);
+  assert.equal(expired.quick[0].value, 'Guarded');
+  assert.equal(projection.testBuildTiles(source), current);
+
+  const recovered = projection.testBuildTiles({
+    ...source,
+    egpu: [{ ...source.egpu[0], detail: 'Reconnected' }],
+  });
+  assert.match(status(recovered).detail, /Reconnected/);
+  assert.doesNotMatch(status(current).detail, /Reconnected/);
+  assert.equal(status(expired).value, 'Unavailable');
+});
