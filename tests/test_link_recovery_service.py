@@ -133,6 +133,143 @@ class RecoveryPreflightTests(unittest.TestCase):
             self.assertTrue(first.result(timeout=5).ok)
         self.assertEqual(commands.calls, [RESTART])
 
+    def test_detach_invalidates_preflight_even_if_the_transport_returns(self):
+        for automatic, strategy in (
+            (True, LinkRecoveryStrategy.SESSION_RESTART),
+            (False, LinkRecoveryStrategy.SESSION_RESTART),
+            (False, LinkRecoveryStrategy.SESSION_STOP_START),
+        ):
+            for reattached in (False, True):
+                with self.subTest(automatic=automatic, strategy=strategy, reattached=reattached):
+                    commands = FakeCommands()
+                    svc, _ = service(commands, [True, True])
+                    entered, release = Event(), Event()
+
+                    def preflight():
+                        entered.set()
+                        self.assertTrue(release.wait(timeout=5))
+                        return ""
+
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        first = pool.submit(svc.recover, USER, automatic=automatic,
+                                            strategy=strategy, preflight=preflight)
+                        try:
+                            self.assertTrue(entered.wait(timeout=5))
+                            svc.observe_transport(False)
+                            if reattached:
+                                svc.observe_transport(True)
+                            self.assertTrue(svc.attempted)
+                            self.assertEqual(svc.recover(USER).code, "link_recovery.already_attempted")
+                            self.assertEqual(commands.calls, [])
+                        finally:
+                            release.set()
+                        refused = first.result(timeout=5)
+                    self.assertFalse(refused.ok)
+                    self.assertEqual(refused.code, "link_recovery.transport_changed")
+                    self.assertEqual(refused.strategy, strategy.value)
+                    self.assertFalse(svc.attempted)
+                    self.assertEqual(commands.calls, [])
+
+                    # A new attachment still has its entire service budget.
+                    svc.observe_transport(True)
+                    for _ in range(2):
+                        self.assertTrue(svc.recover(USER, automatic=True, preflight=lambda: "").ok)
+                    self.assertEqual(
+                        svc.recover(USER, automatic=True).code, "link_recovery.already_attempted",
+                    )
+                    self.assertEqual(commands.calls, [RESTART, RESTART])
+
+    def test_preflight_denial_is_preserved_and_present_samples_do_not_cancel(self):
+        commands = FakeCommands()
+        svc, _ = service(commands, [True])
+
+        def refused():
+            svc.observe_transport(False)
+            return "link_recovery.game_running"
+
+        def admitted():
+            svc.observe_transport(True)
+            return ""
+
+        self.assertEqual(svc.recover(USER, preflight=refused).code, "link_recovery.game_running")
+        self.assertFalse(svc.attempted)
+        self.assertTrue(svc.recover(USER, preflight=admitted).ok)
+        self.assertEqual(commands.calls, [RESTART])
+
+    def test_dispatch_accounting_runs_only_after_all_vetoes_and_before_the_command(self):
+        commands = FakeCommands(failing={RESTART})
+        svc, _ = service(commands, [], watch=0)
+        charged = []
+
+        def account():
+            charged.append(len(commands.calls))
+
+        def stale():
+            svc.observe_transport(False)
+            return ""
+
+        for preflight in (stale, lambda: "link_recovery.game_running"):
+            denied = svc.recover(USER, automatic=True, preflight=preflight, on_dispatch=account)
+            self.assertFalse(denied.ok)
+            self.assertEqual(charged, [])
+            self.assertEqual(commands.calls, [])
+
+        for _ in range(3):
+            svc.recover(USER, automatic=True, preflight=lambda: "", on_dispatch=account)
+        # Each failed restart gets one restore. Neither the restore nor a
+        # subsequent budget refusal consumes a separate scheduler attempt.
+        self.assertEqual(charged, [0, 2])
+        self.assertEqual(commands.calls, [RESTART] * 4)
+
+    def test_failed_dispatch_accounting_releases_without_issuing_a_command(self):
+        commands = FakeCommands()
+        svc, _ = service(commands, [True])
+
+        def unavailable():
+            raise RuntimeError("scheduler declined")
+
+        with self.assertRaises(RuntimeError):
+            svc.recover(USER, automatic=True, preflight=lambda: "", on_dispatch=unavailable)
+        self.assertFalse(svc.attempted)
+        self.assertEqual(commands.calls, [])
+        self.assertTrue(svc.recover(USER).ok)
+
+    def test_uncertain_presence_interrupts_preflight_without_replenishing_attempts(self):
+        for present in (None, 0, "", 1):
+            with self.subTest(present=present):
+                commands = FakeCommands()
+                svc, _ = service(commands, [True, True])
+                self.assertTrue(svc.recover(USER, automatic=True).ok)
+
+                def preflight():
+                    svc.observe_transport(present)
+                    return ""
+
+                result = svc.recover(USER, automatic=True, preflight=preflight)
+                self.assertEqual(result.code, "link_recovery.transport_changed")
+                self.assertTrue(svc.attempted)
+                self.assertEqual(commands.calls, [RESTART])
+                svc.observe_transport(True)
+                self.assertTrue(svc.recover(USER, automatic=True).ok)
+                self.assertEqual(svc.recover(USER, automatic=True).code, "link_recovery.already_attempted")
+                self.assertEqual(commands.calls, [RESTART, RESTART])
+
+    def test_detach_after_stop_preserves_exclusion_and_restores_the_session(self):
+        commands, clock = FakeCommands(), Clock()
+
+        def observe():
+            self.assertEqual(commands.calls, [STOP])
+            svc.observe_transport(False)
+            self.assertEqual(svc.recover(USER).code, "link_recovery.already_attempted")
+            return False
+
+        svc = LinkRecoveryService(commands, observe, now=clock.now, sleep=clock.sleep, watch_seconds=0)
+        outcome = svc.recover(USER, strategy=LinkRecoveryStrategy.SESSION_STOP_START)
+        self.assertEqual(outcome.code, "link_recovery.link_absent")
+        self.assertTrue(outcome.session_restored)
+        self.assertEqual(commands.calls, [STOP, START])
+        self.assertFalse(svc.attempted)
+
     def test_unavailable_preflight_releases_reservation_without_spending_attempt(self):
         for result in (None, False, "link_recovery.transition_busy", OSError("private")):
             with self.subTest(result=type(result).__name__):

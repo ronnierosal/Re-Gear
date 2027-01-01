@@ -198,16 +198,20 @@ class LinkRecoveryService:
         self._default_strategy = default_strategy
         self._attempted = False
         self._state_lock = Lock()
+        self._transport_revision = 0
         self._in_flight = False
         self._attempt_count = 0
         self._automatic_only = True
 
     # -- the latch -----------------------------------------------------------
 
-    def observe_transport(self, present: bool) -> None:
-        """Re-arm when the eGPU goes away, so a replug earns a fresh offer."""
-        if not present:
-            with self._state_lock:
+    def observe_transport(self, present: bool | None) -> None:
+        """A gap invalidates pending checks. Only confirmed absence rearms recovery."""
+        if present is True:
+            return
+        with self._state_lock:
+            self._transport_revision += 1
+            if present is False:
                 self._attempted = False
                 self._attempt_count = 0
                 self._automatic_only = True
@@ -246,6 +250,7 @@ class LinkRecoveryService:
         strategy: LinkRecoveryStrategy | str | None = None,
         automatic: bool = False,
         preflight: Callable[[], str] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> LinkRecoveryOutcome:
         """Disturb the session by the chosen strategy and watch for the link.
 
@@ -255,6 +260,11 @@ class LinkRecoveryService:
         refused before anything runs costs nothing, because nothing happened.
         Manual callers get one attempt. The automatic scheduler may request two,
         but cannot extend a manual attempt or overlap any in-flight operation.
+
+        The optional on_dispatch hook commits scheduler accounting after all
+        vetoes, under the same lock as the service counter. It must be a
+        nonblocking state update with no I/O or calls back into this service.
+        Raising aborts the request before the command or service charge.
         """
         selected = self._default_strategy if strategy is None else strategy
         try:
@@ -284,6 +294,7 @@ class LinkRecoveryService:
                     False, "link_recovery.already_attempted", strategy=chosen.value
                 )
             self._in_flight = True
+            reserved_revision = self._transport_revision
         try:
             # Re-read authority after reservation, without holding the state lock
             # across discovery. Refusal has not spent a hardware attempt.
@@ -298,6 +309,14 @@ class LinkRecoveryService:
                         "link_recovery.observation_unavailable", strategy=chosen.value,
                     )
             with self._state_lock:
+                # Preflight ran unlocked. Even a brief detach invalidates its
+                # evidence. After this commit, restoration must run to completion.
+                if reserved_revision != self._transport_revision:
+                    return LinkRecoveryOutcome(
+                        False, "link_recovery.transport_changed", strategy=chosen.value,
+                    )
+                if on_dispatch is not None:
+                    on_dispatch()
                 self._attempted = True
                 self._attempt_count += 1
                 self._automatic_only = self._automatic_only and automatic
